@@ -2,9 +2,16 @@ package org.example;
 
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
+import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.EnumDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.body.Parameter;
+import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.body.RecordDeclaration;
+import com.github.javaparser.ast.expr.NameExpr;
+import com.github.javaparser.ast.type.ClassOrInterfaceType;
+import java.util.ArrayList;
 import com.github.javaparser.ast.visitor.VoidVisitorAdapter;
 import com.github.javaparser.utils.SourceRoot;
 
@@ -207,8 +214,10 @@ public class ProjectWalker extends VoidVisitorAdapter<ModelListener> {
                 c.getFullyQualifiedName().orElse(c.getNameAsString()),
                 c.getExtendedTypes().stream().map(Object::toString).toList(),
                 c.getImplementedTypes().stream().map(Object::toString).toList(),
-                c.getAnnotations().stream().map(a -> a.getNameAsString()).toList());
+                c.getAnnotations().stream().map(a -> a.getNameAsString()).toList(),
+                c.getModifiers().stream().map(m -> m.getKeyword().asString()).toList());
         super.visit(c, out);
+        out.references(referencedNames(c));
         out.endType();
     }
 
@@ -223,8 +232,32 @@ public class ProjectWalker extends VoidVisitorAdapter<ModelListener> {
         out.startType("enum", e.getNameAsString(),
                 e.getFullyQualifiedName().orElse(e.getNameAsString()),
                 List.of(), e.getImplementedTypes().stream().map(Object::toString).toList(),
-                e.getAnnotations().stream().map(a -> a.getNameAsString()).toList());
+                e.getAnnotations().stream().map(a -> a.getNameAsString()).toList(),
+                e.getModifiers().stream().map(m -> m.getKeyword().asString()).toList());
         super.visit(e, out);
+        out.references(referencedNames(e));
+        out.endType();
+    }
+
+    /**
+     * Обрабатывает record: передаёт метаданные типа, компоненты record как поля (неявно private final),
+     * обходит остальные члены и закрывает тип.
+     *
+     * @param r   объявление record JavaParser
+     * @param out слушатель модели
+     */
+    @Override
+    public void visit(RecordDeclaration r, ModelListener out) {
+        out.startType("record", r.getNameAsString(),
+                r.getFullyQualifiedName().orElse(r.getNameAsString()),
+                List.of(), r.getImplementedTypes().stream().map(Object::toString).toList(),
+                r.getAnnotations().stream().map(a -> a.getNameAsString()).toList(),
+                r.getModifiers().stream().map(m -> m.getKeyword().asString()).toList());
+        for (Parameter p : r.getParameters()) {
+            out.field(p.getNameAsString(), p.getTypeAsString(), List.of("private", "final"));
+        }
+        super.visit(r, out);
+        out.references(referencedNames(r));
         out.endType();
     }
 
@@ -254,5 +287,34 @@ public class ProjectWalker extends VoidVisitorAdapter<ModelListener> {
                 m.getParameters().stream()
                         .map(p -> new org.example.Param(p.getNameAsString(), p.getTypeAsString())).toList(),
                 m.getModifiers().stream().map(x -> x.getKeyword().asString()).toList());
+    }
+
+    /**
+     * Обрабатывает явно объявленный конструктор: передаётся как метод с именем класса,
+     * а в качестве типа возврата — имя класса (как в UMLFri-диаграммах, нарисованных вручную).
+     * Неявные конструкторы по умолчанию в исходниках отсутствуют и не выводятся.
+     *
+     * @param c   объявление конструктора JavaParser
+     * @param out слушатель модели
+     */
+    @Override
+    public void visit(ConstructorDeclaration c, ModelListener out) {
+        out.method(c.getNameAsString(), c.getNameAsString(),
+                c.getParameters().stream()
+                        .map(p -> new org.example.Param(p.getNameAsString(), p.getTypeAsString())).toList(),
+                c.getModifiers().stream().map(x -> x.getKeyword().asString()).toList());
+    }
+
+    /**
+     * Собирает простые имена всех упомянутых типов и идентификаторов (в т.ч. {@code Util.call()}) в теле узла.
+     *
+     * @param n узел типа
+     * @return имена с повторами
+     */
+    private static List<String> referencedNames(Node n) {
+        List<String> r = new ArrayList<>();
+        n.findAll(ClassOrInterfaceType.class).forEach(t -> r.add(t.getNameAsString()));
+        n.findAll(NameExpr.class).forEach(x -> r.add(x.getNameAsString()));
+        return r;
     }
 }

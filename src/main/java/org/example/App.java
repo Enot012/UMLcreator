@@ -15,8 +15,8 @@ public class App {
      * @throws Exception при ошибке компиляции исходников, разбора или записи файла
      */
     public static void main(String[] args) throws Exception {
-        String srcDir = args.length > 0 ? args[0] : "/home/enot012/University/INF/Clock/src/";
-        String outFile = args.length > 1 ? args[1] : "main.frip2";
+        String srcDir = args.length > 0 ? args[0] : "/home/enot012/University/US/Mammonths/src";
+        String outFile = args.length > 1 ? args[1] : "Mams.frip2";
         String projectName = args.length > 2 ? args[2] : "Me";
         String compiledDir = args.length > 3 ? args[3] : null;
 

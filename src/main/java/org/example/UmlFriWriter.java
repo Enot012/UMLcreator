@@ -24,32 +24,41 @@ public class UmlFriWriter implements ModelListener {
      * - startPackage(name): имя пакета из CompilationUnit, например "org.example" или "".
      * - startType(...): kind = "class"|"interface"|"enum"; name = простое имя; qualifiedName = FQN или простое;
      *   extendsTypes/implementsTypes/annotations = строковые представления JavaParser (toString/asString),
-     *   например "Base<T>", "Runnable", "Override".
+     *   например "Base<T>", "Runnable", "Override"; modifiers = ключевые слова типа, например ["public","abstract"].
      * - field(name, type, modifiers): type = JavaParser getTypeAsString(), например "String", "List<Param>",
      *   "Map<String, Object>"; modifiers = ключевые слова JavaParser, например ["private","static","final"].
-     * - method(name, returnType, params, modifiers): name = "new"/ctor в JavaParser? нет, для методов getNameAsString(),
-     *   для конструкторов ProjectWalker сейчас не ловит ConstructorDeclaration отдельно; returnType = getTypeAsString(),
+     * - method(name, returnType, params, modifiers): name = getNameAsString(); returnType = getTypeAsString(),
      *   например "void", "List<String>"; params = Param(name,type), type как getTypeAsString();
      *   modifiers = ["public","static"...].
      * - События идут в порядке обхода AST: package -> type -> field/method/вложенный type -> endType -> endPackage.
+     *
+     * Схема вывода соответствует реальному формату umlfri2 (см. datalayer/savers/projectsaver.py и
+     * addons/infjavauml/metamodel в репозитории umlfri2): extends/implements моделируются как настоящие
+     * Connection (generalisation/implementation) между Element'ами типа "class", а не как текст; Java-пакеты
+     * моделируются как настоящие вложенные Element type="package".
      */
 
     private static final String MODEL_NS = "http://umlfri.org/v2/model.xsd";
     private static final String METAMODEL_ID = "urn:umlfri.org:metamodel:infjavauml";
     private static final String METAMODEL_VERSION = "0.2.0";
 
-    private static final int COLS = 4;
-    private static final int X0 = 40;
-    private static final int Y0 = 40;
-    private static final int W = 420;
-    private static final int H = 380;
-    private static final int GAP_X = 40;
-    private static final int GAP_Y = 80;
+    // Грубая оценка размера блока по содержимому (umlfri2 сам доращивает блок до содержимого,
+    // если сохранённый width/height меньше необходимого — см. ElementVisual.__create_appearance_object
+    // в репозитории umlfri2 — поэтому вместо фиксированного размера на ячейку сетки оцениваем
+    // размер каждого блока по его тексту, с запасом, чтобы не оказаться меньше реального).
+    private static final double CHAR_PX = 7.4;
+    private static final int LINE_H = 18;
+    private static final int SECTION_PAD = 10;
+    private static final int DIVIDER_H = 4;
+    private static final int MIN_W = 160;
+    private static final int MIN_H = 70;
+    private static final int SAFETY = 10;
 
     private final Path outFile;
     private final String projectName;
     private final List<TypeInfo> types = new ArrayList<>();
     private final Map<String, TypeInfo> byQualifiedName = new LinkedHashMap<>();
+    private final Map<String, List<TypeInfo>> bySimpleName = new LinkedHashMap<>();
     private final Deque<TypeInfo> stack = new ArrayDeque<>();
     private String currentPackage = "";
 
@@ -78,12 +87,14 @@ public class UmlFriWriter implements ModelListener {
     @Override
     public void startType(String kind, String name, String qualifiedName,
                           List<String> extendsTypes, List<String> implementsTypes,
-                          List<String> annotations) {
+                          List<String> annotations, List<String> modifiers) {
         String qn = qualifiedName == null || qualifiedName.isBlank() ? name : qualifiedName;
         TypeInfo parent = stack.peekLast();
-        TypeInfo info = new TypeInfo(uuid(), kind, name, qn, currentPackage, parent, extendsTypes, implementsTypes, annotations);
+        TypeInfo info = new TypeInfo(uuid(), kind, name, qn, currentPackage, parent,
+                extendsTypes, implementsTypes, annotations, modifiers);
         types.add(info);
         byQualifiedName.put(qn, info);
+        bySimpleName.computeIfAbsent(name, k -> new ArrayList<>()).add(info);
         stack.addLast(info);
     }
 
@@ -100,6 +111,14 @@ public class UmlFriWriter implements ModelListener {
         TypeInfo current = stack.peekLast();
         if (current != null) {
             current.methods.add(new MethodInfo(name, returnType, params, modifiers));
+        }
+    }
+
+    @Override
+    public void references(List<String> names) {
+        TypeInfo current = stack.peekLast();
+        if (current != null && names != null) {
+            current.references.addAll(names);
         }
     }
 
@@ -130,11 +149,16 @@ public class UmlFriWriter implements ModelListener {
             Files.createDirectories(parent);
         }
 
+        List<ConnectionInfo> connections = resolveConnections();
+        layout(connections);
+        routeConnections(connections);
+        PackageNode packageTree = buildPackageTree();
+
         String projectId = uuid();
         String diagramId = uuid();
         String pkgId = uuid();
 
-        String projectXml = buildProjectXml(projectId, diagramId, pkgId);
+        String projectXml = buildProjectXml(projectId, diagramId, pkgId, packageTree, connections);
         String solutionXml = buildSolutionXml(uuid(), projectId);
 
         try (OutputStream fos = Files.newOutputStream(outFile);
@@ -147,6 +171,261 @@ public class UmlFriWriter implements ModelListener {
         }
     }
 
+    /**
+     * Послойная раскладка (см. {@link LayeredLayout}): родитель выше потомка, пользователь выше используемого.
+     * Рёбра иерархии — extends/implements; рёбра зависимостей — по именам типов проекта в телах типов,
+     * сигнатурах полей и методов. Размеры округляются до кратных 20, координаты — до кратных 10
+     * (центры блоков на сетке маршрутизатора).
+     */
+    private void layout(List<ConnectionInfo> connections) {
+        int n = types.size();
+        int[] w = new int[n];
+        int[] h = new int[n];
+        for (int i = 0; i < n; i++) {
+            TypeInfo t = types.get(i);
+            t.idx = i;
+            int[] size = computeSize(t);
+            t.w = (size[0] + 19) / 20 * 20;
+            t.h = (size[1] + 19) / 20 * 20;
+            w[i] = t.w;
+            h[i] = t.h;
+        }
+
+        List<int[]> hier = new ArrayList<>();
+        for (ConnectionInfo c : connections) {
+            if (c.isHierarchy()) hier.add(new int[]{c.destination.idx, c.source.idx});
+        }
+
+        Map<Long, Integer> weights = new LinkedHashMap<>();
+        for (TypeInfo t : types) {
+            List<String> names = new ArrayList<>(t.references);
+            for (FieldInfo f : t.fields) names.addAll(identifiers(f.type));
+            for (MethodInfo m : t.methods) {
+                names.addAll(identifiers(m.returnType));
+                if (m.params != null) for (Param p : m.params) names.addAll(identifiers(p.type()));
+            }
+            for (String name : names) {
+                List<TypeInfo> cands = bySimpleName.get(name);
+                if (cands == null || cands.size() != 1) continue;
+                TypeInfo target = cands.get(0);
+                if (target == t) continue;
+                weights.merge((long) t.idx * n + target.idx, 1, Integer::sum);
+            }
+        }
+        List<int[]> usage = new ArrayList<>();
+        weights.forEach((k, v) -> usage.add(new int[]{(int) (k / n), (int) (k % n), v}));
+
+        LayeredLayout.Result r = LayeredLayout.layout(w, h, hier, usage);
+        for (TypeInfo t : types) {
+            t.x = r.x[t.idx];
+            t.y = r.y[t.idx];
+        }
+    }
+
+    private static List<String> identifiers(String type) {
+        List<String> r = new ArrayList<>();
+        if (type == null) return r;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*").matcher(type);
+        while (m.find()) r.add(m.group());
+        return r;
+    }
+
+    /**
+     * Приблизительный размер блока по его содержимому (имя/стереотип/поля/методы), с запасом.
+     * umlfri2 измеряет текст настоящими метриками шрифта и доращивает блок, если наш сохранённый
+     * размер окажется меньше — здесь достаточно не промахнуться мимо, а не совпасть пиксель-в-пиксель.
+     */
+    private int[] computeSize(TypeInfo t) {
+        List<String> lines = new ArrayList<>();
+        lines.add(t.name);
+        String stereotype = stereotypeFor(t);
+        if (!stereotype.isEmpty()) {
+            lines.add("«" + stereotype + "»");
+        }
+        for (FieldInfo f : t.fields) {
+            String vis = visibility(f.modifiers);
+            String type = (f.type != null && !f.type.isBlank()) ? ": " + f.type : "";
+            String fst = hasModifier(f.modifiers, "final") ? "«final»  " : "";
+            lines.add((vis == null ? "" : vis + " ") + fst + f.name + type);
+        }
+        for (MethodInfo m : t.methods) {
+            String vis = visibility(m.modifiers);
+            String params = m.params == null ? "" : m.params.stream()
+                    .map(p -> p.name() + (p.type() != null && !p.type().isBlank() ? ": " + p.type() : ""))
+                    .reduce((a, b) -> a + ", " + b).orElse("");
+            String rtype = (m.returnType != null && !m.returnType.isBlank()) ? ": " + m.returnType : "";
+            String mst = hasModifier(m.modifiers, "final") ? "«final»  " : "";
+            lines.add((vis == null ? "" : vis + " ") + mst + m.name + "(" + params + ")" + rtype);
+        }
+
+        int maxLen = lines.stream().mapToInt(String::length).max().orElse(10);
+        int width = Math.max(MIN_W, (int) Math.ceil(maxLen * CHAR_PX) + SAFETY * 2);
+
+        int height = LINE_H + SECTION_PAD;
+        if (!stereotype.isEmpty()) height += LINE_H;
+        if (!t.fields.isEmpty()) height += DIVIDER_H + SECTION_PAD + t.fields.size() * LINE_H;
+        if (!t.methods.isEmpty()) height += DIVIDER_H + SECTION_PAD + t.methods.size() * LINE_H;
+        height = Math.max(MIN_H, height + SAFETY);
+
+        return new int[]{width, height};
+    }
+
+    /**
+     * Превращает extends/implements в настоящие связи umlfri2 (generalisation/implementation) там,
+     * где цель однозначно находится среди разобранных типов. Нераспознанные ссылки (внешние классы
+     * вроде {@code Thread} или неоднозначные простые имена) остаются текстом в note типа.
+     */
+    private List<ConnectionInfo> resolveConnections() {
+        List<ConnectionInfo> result = new ArrayList<>();
+        for (TypeInfo t : types) {
+            for (String ext : t.extendsTypes) {
+                TypeInfo target = resolve(ext);
+                if (target != null && target != t) {
+                    ConnectionInfo c = new ConnectionInfo(uuid(), "generalisation", t, target);
+                    t.outgoingConnections.add(c);
+                    t.resolvedRelations.add(ext);
+                    result.add(c);
+                }
+            }
+            for (String impl : t.implementsTypes) {
+                TypeInfo target = resolve(impl);
+                if (target != null && target != t) {
+                    ConnectionInfo c = new ConnectionInfo(uuid(), "implementation", t, target);
+                    t.outgoingConnections.add(c);
+                    t.resolvedRelations.add(impl);
+                    result.add(c);
+                }
+            }
+        }
+        addAssociations(result);
+        return result;
+    }
+
+    /**
+     * Добавляет ассоциации "тип -> тип проекта" для полей, параметров и возвращаемых значений.
+     * Одна связь на пару (источник, цель): поля дают имя связи (имена полей) и кратность "*" для
+     * коллекций/массивов, а типы только в сигнатурах методов — стереотип "use". Если связь есть в обе
+     * стороны, она объединяется в одну двустороннюю. Пары, уже связанные наследованием, пропускаются.
+     */
+    private void addAssociations(List<ConnectionInfo> result) {
+        Map<String, ConnectionInfo> byPair = new LinkedHashMap<>();
+        for (TypeInfo t : types) {
+            Map<TypeInfo, List<String>> fieldNames = new LinkedHashMap<>();
+            Map<TypeInfo, Boolean> many = new LinkedHashMap<>();
+            Map<TypeInfo, Boolean> used = new LinkedHashMap<>();
+            for (FieldInfo f : t.fields) {
+                for (TypeInfo target : referencedTypes(f.type)) {
+                    if (target == t) continue;
+                    fieldNames.computeIfAbsent(target, k -> new ArrayList<>()).add(f.name);
+                    if (isMany(f.type)) many.put(target, true);
+                }
+            }
+            for (MethodInfo m : t.methods) {
+                List<String> sigTypes = new ArrayList<>();
+                sigTypes.add(m.returnType);
+                if (m.params != null) for (Param p : m.params) sigTypes.add(p.type());
+                for (String st : sigTypes) {
+                    for (TypeInfo target : referencedTypes(st)) {
+                        if (target != t) used.put(target, true);
+                    }
+                }
+            }
+            Map<TypeInfo, Boolean> all = new LinkedHashMap<>(used);
+            fieldNames.keySet().forEach(k -> all.put(k, true));
+            for (TypeInfo target : all.keySet()) {
+                if (isRelated(result, t, target)) continue;
+                ConnectionInfo reverse = byPair.get(target.id + ">" + t.id);
+                if (reverse != null) {
+                    reverse.direction = "bidirectional";
+                    continue;
+                }
+                ConnectionInfo c = new ConnectionInfo(uuid(), "association", t, target);
+                // Подписи (имена полей, «use») не выводятся: на плотной диаграмме они перекрывают друг друга.
+                if (many.containsKey(target)) c.destCardinality = "*";
+                t.outgoingConnections.add(c);
+                byPair.put(t.id + ">" + target.id, c);
+                result.add(c);
+            }
+        }
+    }
+
+    private static boolean isRelated(List<ConnectionInfo> conns, TypeInfo a, TypeInfo b) {
+        for (ConnectionInfo c : conns) {
+            if (!c.isHierarchy()) continue;
+            if ((c.source == a && c.destination == b) || (c.source == b && c.destination == a)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isMany(String type) {
+        return type != null && (type.contains("[") || type.matches(".*\\b(List|Set|Collection|Map|Queue|Deque|Iterable)\\b.*"));
+    }
+
+    /** Типы проекта, упомянутые в строке типа (с учётом дженериков и массивов). */
+    private List<TypeInfo> referencedTypes(String type) {
+        List<TypeInfo> r = new ArrayList<>();
+        for (String id : identifiers(type)) {
+            List<TypeInfo> cands = bySimpleName.get(id);
+            if (cands != null && cands.size() == 1 && !r.contains(cands.get(0))) r.add(cands.get(0));
+        }
+        return r;
+    }
+
+    private TypeInfo resolve(String typeRef) {
+        if (typeRef == null || typeRef.isBlank()) return null;
+        String withoutGenerics = typeRef.contains("<") ? typeRef.substring(0, typeRef.indexOf('<')) : typeRef;
+        withoutGenerics = withoutGenerics.trim();
+
+        TypeInfo byFqn = byQualifiedName.get(withoutGenerics);
+        if (byFqn != null) return byFqn;
+
+        String simple = simpleNameOf(withoutGenerics);
+        List<TypeInfo> candidates = bySimpleName.get(simple);
+        if (candidates != null && candidates.size() == 1) {
+            return candidates.get(0);
+        }
+        return null;
+    }
+
+    private static String simpleNameOf(String typeRef) {
+        int dot = typeRef.lastIndexOf('.');
+        return dot >= 0 ? typeRef.substring(dot + 1) : typeRef;
+    }
+
+    /**
+     * Трассировка связей {@link OrthoRouter}: линии идут по сетке 10px вокруг блоков, не пересекая их.
+     */
+    private void routeConnections(List<ConnectionInfo> connections) {
+        int[][] boxes = new int[types.size()][];
+        for (TypeInfo t : types) boxes[t.idx] = new int[]{t.x, t.y, t.w, t.h};
+        List<int[]> edges = new ArrayList<>();
+        for (ConnectionInfo c : connections) edges.add(new int[]{c.source.idx, c.destination.idx});
+        boolean[] priority = new boolean[connections.size()];
+        for (int i = 0; i < priority.length; i++) priority[i] = connections.get(i).isHierarchy();
+        List<List<int[]>> routes = OrthoRouter.route(boxes, edges, priority);
+        for (int i = 0; i < connections.size(); i++) connections.get(i).points.addAll(routes.get(i));
+    }
+
+    /**
+     * Строит дерево настоящих Java-пакетов как вложенные Element type="package" (как того требует
+     * метамодель umlfri2), только для типов верхнего уровня — вложенные (внутренние) типы остаются
+     * детьми своего охватывающего типа и в дереве пакетов не участвуют.
+     */
+    private PackageNode buildPackageTree() {
+        PackageNode root = new PackageNode(null);
+        for (TypeInfo t : types) {
+            if (t.parent != null) continue;
+            PackageNode node = root;
+            if (!t.pkg.isEmpty()) {
+                for (String segment : t.pkg.split("\\.")) {
+                    node = node.children.computeIfAbsent(segment, PackageNode::new);
+                }
+            }
+            node.classes.add(t);
+        }
+        return root;
+    }
+
     private String buildSolutionXml(String solutionId, String projectId) {
         StringBuilder sb = new StringBuilder();
         sb.append("<?xml version='1.0' encoding='UTF-8'?>\n");
@@ -156,7 +435,8 @@ public class UmlFriWriter implements ModelListener {
         return sb.toString();
     }
 
-    private String buildProjectXml(String projectId, String diagramId, String pkgId) {
+    private String buildProjectXml(String projectId, String diagramId, String pkgId,
+                                    PackageNode packageTree, List<ConnectionInfo> connections) {
         StringBuilder sb = new StringBuilder();
         sb.append("<?xml version='1.0' encoding='UTF-8'?>\n");
         sb.append("<Project xmlns=\"").append(MODEL_NS).append("\" id=\"").append(projectId).append("\">\n");
@@ -169,28 +449,43 @@ public class UmlFriWriter implements ModelListener {
         sb.append("    <Diagram id=\"").append(diagramId).append("\" type=\"class_diagram\">\n");
         sb.append("      <Attribute id=\"name\" value=\"").append(esc(projectName)).append("\"/>\n");
 
-        for (int i = 0; i < types.size(); i++) {
-            TypeInfo t = types.get(i);
-            int col = i % COLS;
-            int row = i / COLS;
-            int x = X0 + col * (W + GAP_X);
-            int y = Y0 + row * (H + GAP_Y);
-            sb.append("      <Element id=\"").append(t.id).append("\" x=\"").append(x)
-                    .append("\" y=\"").append(y)
-                    .append("\" width=\"").append(W)
-                    .append("\" height=\"").append(H).append("\"/>\n");
+        for (TypeInfo t : types) {
+            sb.append("      <Element id=\"").append(t.id).append("\" x=\"").append(t.x)
+                    .append("\" y=\"").append(t.y)
+                    .append("\" width=\"").append(t.w)
+                    .append("\" height=\"").append(t.h).append("\"/>\n");
+        }
+        for (ConnectionInfo c : connections) {
+            sb.append("      <Connection id=\"").append(c.id).append("\">\n");
+            for (int[] p : c.points) {
+                sb.append("        <Point x=\"").append(p[0]).append("\" y=\"").append(p[1]).append("\"/>\n");
+            }
+            sb.append("      </Connection>\n");
         }
         sb.append("    </Diagram>\n");
 
-        for (TypeInfo t : types) {
-            if (t.parent == null) {
-                appendTypeElement(sb, t, "    ");
-            }
+        for (PackageNode child : packageTree.children.values()) {
+            appendPackageElement(sb, child, "    ");
+        }
+        for (TypeInfo t : packageTree.classes) {
+            appendTypeElement(sb, t, "    ");
         }
 
         sb.append("  </Element>\n");
         sb.append("</Project>");
         return sb.toString();
+    }
+
+    private void appendPackageElement(StringBuilder sb, PackageNode node, String indent) {
+        sb.append(indent).append("<Element id=\"").append(node.id).append("\" type=\"package\">\n");
+        sb.append(indent).append("  <Attribute id=\"name\" value=\"").append(esc(node.name)).append("\"/>\n");
+        for (PackageNode child : node.children.values()) {
+            appendPackageElement(sb, child, indent + "  ");
+        }
+        for (TypeInfo t : node.classes) {
+            appendTypeElement(sb, t, indent + "  ");
+        }
+        sb.append(indent).append("</Element>\n");
     }
 
     private void appendTypeElement(StringBuilder sb, TypeInfo t, String indent) {
@@ -202,7 +497,7 @@ public class UmlFriWriter implements ModelListener {
         if (!stereotype.isEmpty()) {
             sb.append(indent).append("  <Attribute id=\"stereotype\" value=\"").append(esc(stereotype)).append("\"/>\n");
         }
-        if (t.hasModifier("abstract") || "interface".equals(t.kind)) {
+        if (hasModifier(t.typeModifiers, "abstract") || "interface".equals(t.kind)) {
             sb.append(indent).append("  <Attribute id=\"abstract\" value=\"True\"/>\n");
         }
 
@@ -214,10 +509,36 @@ public class UmlFriWriter implements ModelListener {
         appendFields(sb, t, indent + "  ");
         appendMethods(sb, t, indent + "  ");
 
-        for (TypeInfo child  : types) {
+        for (TypeInfo child : types) {
             if (child.parent == t) {
                 appendTypeElement(sb, child, indent + "  ");
             }
+        }
+
+        for (ConnectionInfo c : t.outgoingConnections) {
+            sb.append(indent).append("  <Connection id=\"").append(c.id).append("\" type=\"").append(c.type)
+                    .append("\" to=\"").append(c.destination.id).append("\"");
+            if (!"association".equals(c.type)) {
+                sb.append("/>\n");
+                continue;
+            }
+            sb.append(">\n");
+            String in = indent + "    ";
+            if (!c.name.isEmpty()) {
+                sb.append(in).append("<Attribute id=\"name\" value=\"").append(esc(c.name)).append("\"/>\n");
+            }
+            if (!c.stereotype.isEmpty()) {
+                sb.append(in).append("<Attribute id=\"stereotype\" value=\"").append(esc(c.stereotype)).append("\"/>\n");
+            }
+            if (!"toDestination".equals(c.direction)) {
+                sb.append(in).append("<Attribute id=\"direction\" value=\"").append(c.direction).append("\"/>\n");
+            }
+            if (!c.destCardinality.isEmpty()) {
+                sb.append(in).append("<Attribute id=\"destination\">\n");
+                sb.append(in).append("  <Attribute id=\"cardinality\" value=\"").append(esc(c.destCardinality)).append("\"/>\n");
+                sb.append(in).append("</Attribute>\n");
+            }
+            sb.append(indent).append("  </Connection>\n");
         }
 
         sb.append(indent).append("</Element>\n");
@@ -239,6 +560,9 @@ public class UmlFriWriter implements ModelListener {
             if (hasModifier(f.modifiers, "static")) {
                 sb.append(indent).append("    <Attribute id=\"static\" value=\"True\"/>\n");
             }
+            if (hasModifier(f.modifiers, "final")) {
+                sb.append(indent).append("    <Attribute id=\"stereotype\" value=\"final\"/>\n");
+            }
             sb.append(indent).append("  </Item>\n");
         }
         sb.append(indent).append("</Attribute>\n");
@@ -250,10 +574,11 @@ public class UmlFriWriter implements ModelListener {
         for (MethodInfo m : t.methods) {
             sb.append(indent).append("  <Item>\n");
             sb.append(indent).append("    <Attribute id=\"name\" value=\"").append(esc(m.name)).append("\"/>\n");
-            if (m.returnType != null && !m.returnType.isBlank() && !"void".equals(m.returnType)) {
+            if (m.returnType != null && !m.returnType.isBlank()) {
                 sb.append(indent).append("    <Attribute id=\"rtype\" value=\"").append(esc(m.returnType)).append("\"/>\n");
             }
             String vis = visibility(m.modifiers);
+            if (vis == null && !"interface".equals(t.kind)) vis = "~"; // дефолт метамодели для операций — "+"
             if (vis != null) {
                 sb.append(indent).append("    <Attribute id=\"visibility\" value=\"").append(esc(vis)).append("\"/>\n");
             }
@@ -262,6 +587,9 @@ public class UmlFriWriter implements ModelListener {
             }
             if (hasModifier(m.modifiers, "abstract")) {
                 sb.append(indent).append("    <Attribute id=\"abstract\" value=\"True\"/>\n");
+            }
+            if (hasModifier(m.modifiers, "final")) {
+                sb.append(indent).append("    <Attribute id=\"stereotype\" value=\"final\"/>\n");
             }
             if (m.params != null && !m.params.isEmpty()) {
                 sb.append(indent).append("    <Attribute id=\"parameters\">\n");
@@ -285,11 +613,15 @@ public class UmlFriWriter implements ModelListener {
         if (t.qualifiedName != null && !t.qualifiedName.equals(t.name)) {
             parts.add("FQN: " + t.qualifiedName);
         }
-        if (t.extendsTypes != null && !t.extendsTypes.isEmpty()) {
-            parts.add("extends: " + String.join(", ", t.extendsTypes));
+        List<String> extUnresolved = t.extendsTypes.stream()
+                .filter(s -> !t.resolvedRelations.contains(s)).toList();
+        List<String> implUnresolved = t.implementsTypes.stream()
+                .filter(s -> !t.resolvedRelations.contains(s)).toList();
+        if (!extUnresolved.isEmpty()) {
+            parts.add("extends: " + String.join(", ", extUnresolved));
         }
-        if (t.implementsTypes != null && !t.implementsTypes.isEmpty()) {
-            parts.add("implements: " + String.join(", ", t.implementsTypes));
+        if (!implUnresolved.isEmpty()) {
+            parts.add("implements: " + String.join(", ", implUnresolved));
         }
         if (t.annotations != null && !t.annotations.isEmpty()) {
             parts.add("annotations: @" + String.join(", @", t.annotations));
@@ -298,13 +630,17 @@ public class UmlFriWriter implements ModelListener {
     }
 
     private static String stereotypeFor(TypeInfo t) {
-        if ("interface".equals(t.kind)) return "interface";
-        if ("enum".equals(t.kind)) return "enum";
-        return "";
+        List<String> parts = new ArrayList<>();
+        if ("interface".equals(t.kind)) parts.add("interface");
+        else if ("enum".equals(t.kind)) parts.add("enum");
+        else if ("record".equals(t.kind)) parts.add("record");
+        if (hasModifier(t.typeModifiers, "final")) parts.add("final");
+        return String.join(", ", parts);
     }
 
     private static String mapKind(String kind) {
-        // infjavauml metamodel has "class" element; interface/enum are represented as class with stereotype.
+        // В метамодели infjavauml есть только Element type="class"; interface/enum — тот же
+        // class со stereotype.
         return "class";
     }
 
@@ -312,7 +648,7 @@ public class UmlFriWriter implements ModelListener {
         if (hasModifier(modifiers, "private")) return "-";
         if (hasModifier(modifiers, "protected")) return "#";
         if (hasModifier(modifiers, "public")) return "+";
-        if (hasModifier(modifiers, "package") || hasModifier(modifiers, "default")) return "~";
+        if (hasModifier(modifiers, "package")) return "~";
         return null; // package-private in Java; UMLfri may show empty
     }
 
@@ -382,11 +718,18 @@ public class UmlFriWriter implements ModelListener {
         final List<String> extendsTypes;
         final List<String> implementsTypes;
         final List<String> annotations;
+        final List<String> typeModifiers;
         final List<FieldInfo> fields = new ArrayList<>();
         final List<MethodInfo> methods = new ArrayList<>();
+        final List<ConnectionInfo> outgoingConnections = new ArrayList<>();
+        final java.util.Set<String> resolvedRelations = new java.util.HashSet<>();
+
+        final List<String> references = new ArrayList<>();
+        int idx, x, y, w, h;
 
         TypeInfo(String id, String kind, String name, String qualifiedName, String pkg, TypeInfo parent,
-                 List<String> extendsTypes, List<String> implementsTypes, List<String> annotations) {
+                 List<String> extendsTypes, List<String> implementsTypes, List<String> annotations,
+                 List<String> typeModifiers) {
             this.id = id;
             this.kind = kind;
             this.name = name;
@@ -396,10 +739,41 @@ public class UmlFriWriter implements ModelListener {
             this.extendsTypes = extendsTypes == null ? List.of() : List.copyOf(extendsTypes);
             this.implementsTypes = implementsTypes == null ? List.of() : List.copyOf(implementsTypes);
             this.annotations = annotations == null ? List.of() : List.copyOf(annotations);
+            this.typeModifiers = typeModifiers == null ? List.of() : List.copyOf(typeModifiers);
+        }
+    }
+
+    private static final class ConnectionInfo {
+        final String id;
+        final String type;
+        final TypeInfo source;
+        final TypeInfo destination;
+        final List<int[]> points = new ArrayList<>();
+        String name = "";
+        String stereotype = "";
+        String direction = "toDestination";
+        String destCardinality = "";
+
+        boolean isHierarchy() {
+            return "generalisation".equals(type) || "implementation".equals(type);
         }
 
-        boolean hasModifier(String mod) {
-            return "interface".equals(kind) && "abstract".equals(mod); // for kind-based abstract
+        ConnectionInfo(String id, String type, TypeInfo source, TypeInfo destination) {
+            this.id = id;
+            this.type = type;
+            this.source = source;
+            this.destination = destination;
+        }
+    }
+
+    private static final class PackageNode {
+        final String id = uuid();
+        final String name;
+        final Map<String, PackageNode> children = new LinkedHashMap<>();
+        final List<TypeInfo> classes = new ArrayList<>();
+
+        PackageNode(String name) {
+            this.name = name;
         }
     }
 

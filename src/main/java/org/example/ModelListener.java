@@ -19,16 +19,17 @@ public interface ModelListener {
     /**
      * Вызывается при начале описания типа.
      *
-     * @param kind            вид типа: {@code "class"}, {@code "interface"} или {@code "enum"}
+     * @param kind            вид типа: {@code "class"}, {@code "interface"}, {@code "enum"} или {@code "record"}
      * @param name            простое имя типа
      * @param qualifiedName   полное имя типа, если доступно; иначе простое имя
      * @param extendsTypes    строки extends-типа из JavaParser {@code toString()}
      * @param implementsTypes строки implements-типа из JavaParser {@code toString()}
      * @param annotations     имена аннотаций из JavaParser {@code getNameAsString()}
+     * @param modifiers       модификаторы самого типа, например {@code ["public","abstract"]}
      */
     void startType(String kind, String name, String qualifiedName,
                    List<String> extendsTypes, List<String> implementsTypes,
-                   List<String> annotations);
+                   List<String> annotations, List<String> modifiers);
 
     /**
      * Вызывается для каждого поля/переменной поля текущего типа.
@@ -49,6 +50,15 @@ public interface ModelListener {
      */
     void method(String name, String returnType,
                 List<Param> params, List<String> modifiers);
+
+    /**
+     * Вызывается перед {@link #endType()} со всеми простыми именами типов/идентификаторов, упомянутых
+     * в теле текущего типа (с повторами — как вес зависимости). Используется для раскладки диаграммы.
+     *
+     * @param names простые имена, которые могут оказаться типами проекта
+     */
+    default void references(List<String> names) {
+    }
 
     /**
      * Вызывается после обхода всех членов и вложенных типов текущего типа.
