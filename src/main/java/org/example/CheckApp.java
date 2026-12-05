@@ -16,8 +16,8 @@ public class CheckApp {
      * @throws Exception при ошибке компиляции/разбора исходников или чтения диаграммы
      */
     public static void main(String[] args) throws Exception {
-        String srcDir = args.length > 0 ? args[0] : "/home/enot012/University/US/Mammonths/src";
-        String diagram = args.length > 1 ? args[1] : "Mammonts.frip2";
+        String srcDir = args.length > 0 ? args[0] : "/home/enot012/University/INF/SEM/TCP/src";
+        String diagram = args.length > 1 ? args[1] : "tt.frip2";
         String compiledDir = args.length > 2 ? args[2] : null;
 
         List<String> problems = DiagramChecker.check(srcDir, compiledDir, Path.of(diagram).toAbsolutePath());

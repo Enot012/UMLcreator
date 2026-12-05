@@ -172,10 +172,9 @@ public class UmlFriWriter implements ModelListener {
     }
 
     /**
-     * Послойная раскладка (см. {@link LayeredLayout}): родитель выше потомка, пользователь выше используемого.
-     * Рёбра иерархии — extends/implements; рёбра зависимостей — по именам типов проекта в телах типов,
-     * сигнатурах полей и методов. Размеры округляются до кратных 20, координаты — до кратных 10
-     * (центры блоков на сетке маршрутизатора).
+     * Компактная силовая раскладка (см. {@link CompactLayout}). Притяжение: наследование/реализация — сильное,
+     * ассоциации — среднее, упоминания имён проекта в телах и сигнатурах — слабое (чтобы связанные классы
+     * оказывались рядом, даже если линия между ними не рисуется). Размеры округляются до кратных 20.
      */
     private void layout(List<ConnectionInfo> connections) {
         int n = types.size();
@@ -191,12 +190,11 @@ public class UmlFriWriter implements ModelListener {
             h[i] = t.h;
         }
 
-        List<int[]> hier = new ArrayList<>();
-        for (ConnectionInfo c : connections) {
-            if (c.isHierarchy()) hier.add(new int[]{c.destination.idx, c.source.idx});
-        }
-
         Map<Long, Integer> weights = new LinkedHashMap<>();
+        for (ConnectionInfo c : connections) {
+            int weight = c.isHierarchy() ? 30 : c.isComposition() ? 25 : 12;
+            addWeight(weights, c.source.idx, c.destination.idx, weight, n, false);
+        }
         for (TypeInfo t : types) {
             List<String> names = new ArrayList<>(t.references);
             for (FieldInfo f : t.fields) names.addAll(identifiers(f.type));
@@ -204,22 +202,31 @@ public class UmlFriWriter implements ModelListener {
                 names.addAll(identifiers(m.returnType));
                 if (m.params != null) for (Param p : m.params) names.addAll(identifiers(p.type()));
             }
+            Map<TypeInfo, Integer> mentions = new LinkedHashMap<>();
             for (String name : names) {
                 List<TypeInfo> cands = bySimpleName.get(name);
-                if (cands == null || cands.size() != 1) continue;
-                TypeInfo target = cands.get(0);
-                if (target == t) continue;
-                weights.merge((long) t.idx * n + target.idx, 1, Integer::sum);
+                if (cands == null || cands.size() != 1 || cands.get(0) == t) continue;
+                mentions.merge(cands.get(0), 1, Integer::sum);
             }
+            mentions.forEach((target, cnt) -> addWeight(weights, t.idx, target.idx, Math.min(cnt, 6), n, true));
         }
-        List<int[]> usage = new ArrayList<>();
-        weights.forEach((k, v) -> usage.add(new int[]{(int) (k / n), (int) (k % n), v}));
+        List<int[]> edges = new ArrayList<>();
+        weights.forEach((k, v) -> edges.add(new int[]{(int) (k / n), (int) (k % n), Math.min(v, 40)}));
 
-        LayeredLayout.Result r = LayeredLayout.layout(w, h, hier, usage);
+        List<int[]> drawn = new ArrayList<>();
+        for (ConnectionInfo c : connections) drawn.add(new int[]{c.source.idx, c.destination.idx});
+
+        CompactLayout.Result r = CompactLayout.layout(w, h, edges, drawn);
         for (TypeInfo t : types) {
             t.x = r.x[t.idx];
             t.y = r.y[t.idx];
         }
+    }
+
+    private static void addWeight(Map<Long, Integer> weights, int a, int b, int weight, int n, boolean weak) {
+        if (a == b) return;
+        long key = (long) Math.min(a, b) * n + Math.max(a, b);
+        weights.merge(key, weight, Integer::sum);
     }
 
     private static List<String> identifiers(String type) {
@@ -277,62 +284,85 @@ public class UmlFriWriter implements ModelListener {
      */
     private List<ConnectionInfo> resolveConnections() {
         List<ConnectionInfo> result = new ArrayList<>();
-        for (TypeInfo t : types) {
+        Map<String, TypeInfo> external = new LinkedHashMap<>();
+        for (TypeInfo t : List.copyOf(types)) {
             for (String ext : t.extendsTypes) {
                 TypeInfo target = resolve(ext);
+                if (target == null) target = externalType(ext, "class", external);
                 if (target != null && target != t) {
-                    ConnectionInfo c = new ConnectionInfo(uuid(), "generalisation", t, target);
-                    t.outgoingConnections.add(c);
-                    t.resolvedRelations.add(ext);
-                    result.add(c);
+                    addRelation(result, t, target, "generalisation", ext);
                 }
             }
             for (String impl : t.implementsTypes) {
                 TypeInfo target = resolve(impl);
+                if (target == null) target = externalType(impl, "interface", external);
                 if (target != null && target != t) {
-                    ConnectionInfo c = new ConnectionInfo(uuid(), "implementation", t, target);
-                    t.outgoingConnections.add(c);
-                    t.resolvedRelations.add(impl);
-                    result.add(c);
+                    addRelation(result, t, target, "implementation", impl);
                 }
             }
         }
+        types.addAll(external.values());
+        addNestedCompositions(result);
         addAssociations(result);
         return result;
     }
 
     /**
-     * Добавляет ассоциации "тип -> тип проекта" для полей, параметров и возвращаемых значений.
-     * Одна связь на пару (источник, цель): поля дают имя связи (имена полей) и кратность "*" для
-     * коллекций/массивов, а типы только в сигнатурах методов — стереотип "use". Если связь есть в обе
-     * стороны, она объединяется в одну двустороннюю. Пары, уже связанные наследованием, пропускаются.
+     * Композиция для вложенных (внутренних) классов: связь идёт от вложенного типа к охватывающему,
+     * ромб рисуется у внешнего класса (метамодель ставит стрелку на конец назначения).
+     */
+    private void addNestedCompositions(List<ConnectionInfo> result) {
+        for (TypeInfo t : List.copyOf(types)) {
+            if (t.parent == null || t.external) continue;
+            addRelation(result, t, t.parent, "composition", t.parent.name);
+        }
+    }
+
+    private void addRelation(List<ConnectionInfo> result, TypeInfo from, TypeInfo to, String type, String ref) {
+        ConnectionInfo c = new ConnectionInfo(uuid(), type, from, to);
+        from.outgoingConnections.add(c);
+        from.resolvedRelations.add(ref);
+        result.add(c);
+    }
+
+    /**
+     * Блок для типа из библиотек (например, {@code JPanel}, {@code Runnable}), на который ссылается extends/implements.
+     * Не создаётся, если простое имя совпадает с классом проекта (неоднозначная ссылка остаётся текстом в note).
+     * Блок один на имя; в таблицы поиска по именам не добавляется, поэтому ассоциации к нему не строятся.
+     */
+    private TypeInfo externalType(String typeRef, String kind, Map<String, TypeInfo> external) {
+        if (typeRef == null || typeRef.isBlank()) return null;
+        String bare = (typeRef.contains("<") ? typeRef.substring(0, typeRef.indexOf('<')) : typeRef).trim();
+        String simple = simpleNameOf(bare);
+        if (simple.isEmpty() || bySimpleName.containsKey(simple)) return null;
+        TypeInfo existing = external.get(simple);
+        if (existing != null) return existing;
+        TypeInfo t = new TypeInfo(uuid(), kind, simple, bare, "", null,
+                List.of(), List.of(), List.of(), List.of());
+        t.external = true;
+        external.put(simple, t);
+        return t;
+    }
+
+    /**
+     * Добавляет ассоциации "класс -> класс проекта" только для полей: класс владеет полем типа другого
+     * класса (в том числе {@code List<X>} и массивы — тогда на конце кратность "*"). Типы только в параметрах
+     * и возвращаемых значениях методов связей не создают. Одна связь на пару; если связь есть в обе стороны,
+     * она объединяется в одну двустороннюю. Пары, уже связанные наследованием, пропускаются.
      */
     private void addAssociations(List<ConnectionInfo> result) {
         Map<String, ConnectionInfo> byPair = new LinkedHashMap<>();
         for (TypeInfo t : types) {
-            Map<TypeInfo, List<String>> fieldNames = new LinkedHashMap<>();
+            if (t.external) continue;
             Map<TypeInfo, Boolean> many = new LinkedHashMap<>();
-            Map<TypeInfo, Boolean> used = new LinkedHashMap<>();
             for (FieldInfo f : t.fields) {
                 for (TypeInfo target : referencedTypes(f.type)) {
                     if (target == t) continue;
-                    fieldNames.computeIfAbsent(target, k -> new ArrayList<>()).add(f.name);
-                    if (isMany(f.type)) many.put(target, true);
+                    many.merge(target, isMany(f.type), (a, b) -> a || b);
                 }
             }
-            for (MethodInfo m : t.methods) {
-                List<String> sigTypes = new ArrayList<>();
-                sigTypes.add(m.returnType);
-                if (m.params != null) for (Param p : m.params) sigTypes.add(p.type());
-                for (String st : sigTypes) {
-                    for (TypeInfo target : referencedTypes(st)) {
-                        if (target != t) used.put(target, true);
-                    }
-                }
-            }
-            Map<TypeInfo, Boolean> all = new LinkedHashMap<>(used);
-            fieldNames.keySet().forEach(k -> all.put(k, true));
-            for (TypeInfo target : all.keySet()) {
+            for (Map.Entry<TypeInfo, Boolean> en : many.entrySet()) {
+                TypeInfo target = en.getKey();
                 if (isRelated(result, t, target)) continue;
                 ConnectionInfo reverse = byPair.get(target.id + ">" + t.id);
                 if (reverse != null) {
@@ -340,8 +370,7 @@ public class UmlFriWriter implements ModelListener {
                     continue;
                 }
                 ConnectionInfo c = new ConnectionInfo(uuid(), "association", t, target);
-                // Подписи (имена полей, «use») не выводятся: на плотной диаграмме они перекрывают друг друга.
-                if (many.containsKey(target)) c.destCardinality = "*";
+                if (en.getValue()) c.destCardinality = "*";
                 t.outgoingConnections.add(c);
                 byPair.put(t.id + ">" + target.id, c);
                 result.add(c);
@@ -351,7 +380,7 @@ public class UmlFriWriter implements ModelListener {
 
     private static boolean isRelated(List<ConnectionInfo> conns, TypeInfo a, TypeInfo b) {
         for (ConnectionInfo c : conns) {
-            if (!c.isHierarchy()) continue;
+            if (!c.isHierarchy() && !c.isComposition()) continue;
             if ((c.source == a && c.destination == b) || (c.source == b && c.destination == a)) return true;
         }
         return false;
@@ -554,6 +583,7 @@ public class UmlFriWriter implements ModelListener {
                 sb.append(indent).append("    <Attribute id=\"type\" value=\"").append(esc(f.type)).append("\"/>\n");
             }
             String vis = visibility(f.modifiers);
+            if (vis == null) vis = "~"; // у поля по умолчанию "-", поэтому package-private надо писать явно
             if (vis != null) {
                 sb.append(indent).append("    <Attribute id=\"visibility\" value=\"").append(esc(vis)).append("\"/>\n");
             }
@@ -610,6 +640,7 @@ public class UmlFriWriter implements ModelListener {
 
     private String buildTypeNote(TypeInfo t) {
         List<String> parts = new ArrayList<>();
+        if (t.external) parts.add("external library type");
         if (t.qualifiedName != null && !t.qualifiedName.equals(t.name)) {
             parts.add("FQN: " + t.qualifiedName);
         }
@@ -725,6 +756,7 @@ public class UmlFriWriter implements ModelListener {
         final java.util.Set<String> resolvedRelations = new java.util.HashSet<>();
 
         final List<String> references = new ArrayList<>();
+        boolean external;
         int idx, x, y, w, h;
 
         TypeInfo(String id, String kind, String name, String qualifiedName, String pkg, TypeInfo parent,
@@ -756,6 +788,10 @@ public class UmlFriWriter implements ModelListener {
 
         boolean isHierarchy() {
             return "generalisation".equals(type) || "implementation".equals(type);
+        }
+
+        boolean isComposition() {
+            return "composition".equals(type);
         }
 
         ConnectionInfo(String id, String type, TypeInfo source, TypeInfo destination) {

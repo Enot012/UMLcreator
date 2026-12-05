@@ -29,7 +29,7 @@ public class DiagramChecker {
     // ---------- модель исходников ----------
 
     private static final class SrcType {
-        String kind, name, qn;
+        String kind, name, qn, outerQn;
         List<String> ext, impl, mods;
         final List<SrcField> fields = new ArrayList<>();
         final List<SrcMethod> methods = new ArrayList<>();
@@ -52,6 +52,7 @@ public class DiagramChecker {
             SrcType t = new SrcType();
             t.kind = kind; t.name = name; t.qn = qn == null || qn.isBlank() ? name : qn;
             t.ext = ext; t.impl = impl; t.mods = mods;
+            if (!stack.isEmpty()) t.outerQn = stack.peekLast().qn;
             types.put(t.qn, t);
             stack.addLast(t);
         }
@@ -121,7 +122,7 @@ public class DiagramChecker {
             compareType(s, d, src);
         }
         for (String key : dTypes.keySet()) {
-            if (!src.types.containsKey(key)) {
+            if (!src.types.containsKey(key) && !isExternal(dTypes.get(key))) {
                 problems.add("[" + key + "] класс есть на диаграмме, но отсутствует в исходниках");
             }
         }
@@ -147,6 +148,12 @@ public class DiagramChecker {
         if (expAbs && !actAbs) problems.add("[" + w + "] не отмечен как abstract");
         if (!expAbs && actAbs) problems.add("[" + w + "] отмечен как abstract, но в исходниках это не так");
 
+        if (s.outerQn != null) {
+            DType outer = dTypes.get(s.outerQn);
+            boolean ok = outer != null && d.conns.stream()
+                    .anyMatch(c -> c[0].equals("composition") && c[1].equals(outer.id));
+            if (!ok) problems.add("[" + w + "] нет связи composition с внешним классом " + s.outerQn);
+        }
         compareRelations(s, d, src, s.ext, "generalisation", "extends");
         compareRelations(s, d, src, s.impl, "implementation", "implements");
         compareFields(s, d);
@@ -161,10 +168,21 @@ public class DiagramChecker {
                 boolean ok = dt != null && d.conns.stream()
                         .anyMatch(c -> c[0].equals(connType) && c[1].equals(dt.id));
                 if (!ok) problems.add("[" + s.qn + "] нет связи " + connType + " (" + word + " " + ref + ")");
-            } else if (!d.attrs.getOrDefault("note", "").contains(ref)) {
-                problems.add("[" + s.qn + "] внешний тип «" + ref + "» (" + word + ") нигде не указан (ни связью, ни в note)");
+            } else {
+                // библиотечный тип: отдельный блок на диаграмме и связь к нему (либо упоминание в note)
+                String bare = (ref.contains("<") ? ref.substring(0, ref.indexOf('<')) : ref).trim();
+                DType ext = dTypes.get(bare.substring(bare.lastIndexOf('.') + 1));
+                boolean ok = ext != null && isExternal(ext) && d.conns.stream()
+                        .anyMatch(c -> c[0].equals(connType) && c[1].equals(ext.id));
+                if (!ok && !d.attrs.getOrDefault("note", "").contains(ref)) {
+                    problems.add("[" + s.qn + "] нет блока и связи " + connType + " для библиотечного типа «" + ref + "» (" + word + ")");
+                }
             }
         }
+    }
+
+    private static boolean isExternal(DType d) {
+        return d != null && d.attrs.getOrDefault("note", "").startsWith("external library type");
     }
 
     private static SrcType resolve(Collector src, String ref) {
@@ -194,8 +212,8 @@ public class DiagramChecker {
             }
             List<String> mods = s.isInterface() ? withAll(f.mods(), "public", "static", "final") : f.mods();
             String ev = visibility(mods, false);
-            String av = a.getOrDefault("visibility", "");
-            if (!ev.equals(av) && !(ev.equals("~") && av.isEmpty())) {
+            String av = a.getOrDefault("visibility", "-"); // в метамодели у поля по умолчанию первое значение "-"
+            if (!ev.equals(av)) {
                 problems.add("[" + w + "] видимость поля: в коде «" + show(ev) + "», на диаграмме «" + show(av) + "»");
             }
             compareFlags(w, mods, a, true);
@@ -292,7 +310,6 @@ public class DiagramChecker {
     private static List<String> implicitInterfaceMethodMods(List<String> mods) {
         List<String> r = new ArrayList<>(mods);
         if (!r.contains("private") && !r.contains("public")) r.add("public");
-        if (!r.contains("default") && !r.contains("static") && !r.contains("private") && !r.contains("abstract")) r.add("abstract");
         return r;
     }
 
