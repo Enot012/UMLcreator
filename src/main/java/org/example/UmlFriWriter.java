@@ -61,6 +61,18 @@ public class UmlFriWriter implements ModelListener {
     private final Map<String, List<TypeInfo>> bySimpleName = new LinkedHashMap<>();
     private final Deque<TypeInfo> stack = new ArrayDeque<>();
     private String currentPackage = "";
+    private int variant = 0;
+    private CompactLayout.Anchor anchor = CompactLayout.Anchor.MIDDLE;
+
+    /**
+     * Настройка раскладки: {@code variant} — номер варианта (0 = лучший, больше = сильнее отличается),
+     * {@code anchor} — точка холста, к которой притягиваются блоки.
+     */
+    public UmlFriWriter layoutOptions(int variant, CompactLayout.Anchor anchor) {
+        this.variant = Math.max(0, variant);
+        this.anchor = anchor == null ? CompactLayout.Anchor.MIDDLE : anchor;
+        return this;
+    }
 
     public UmlFriWriter(Path outFile) {
         this(outFile, defaultProjectName(outFile));
@@ -192,7 +204,7 @@ public class UmlFriWriter implements ModelListener {
 
         Map<Long, Integer> weights = new LinkedHashMap<>();
         for (ConnectionInfo c : connections) {
-            int weight = c.isHierarchy() ? 30 : c.isComposition() ? 25 : 12;
+            int weight = c.isHierarchy() ? 30 : c.isComposition() ? 40 : 12;
             addWeight(weights, c.source.idx, c.destination.idx, weight, n, false);
         }
         for (TypeInfo t : types) {
@@ -216,7 +228,7 @@ public class UmlFriWriter implements ModelListener {
         List<int[]> drawn = new ArrayList<>();
         for (ConnectionInfo c : connections) drawn.add(new int[]{c.source.idx, c.destination.idx});
 
-        CompactLayout.Result r = CompactLayout.layout(w, h, edges, drawn);
+        CompactLayout.Result r = CompactLayout.layout(w, h, edges, drawn, variant, anchor);
         for (TypeInfo t : types) {
             t.x = r.x[t.idx];
             t.y = r.y[t.idx];

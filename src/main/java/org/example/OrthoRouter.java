@@ -26,7 +26,7 @@ import java.util.PriorityQueue;
 final class OrthoRouter {
 
     /** Шаг сетки = расстояние между параллельными линиями. */
-    static final int STEP = 5;
+    static final int STEP = 10;
     static final int MARGIN = 20;
     /** Расстояние между соседними портами на стороне блока. */
     static final int PORT_STEP = 10;
