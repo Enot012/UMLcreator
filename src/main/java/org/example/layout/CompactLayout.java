@@ -1,9 +1,17 @@
-package org.example;
+package org.example.layout;
+
+import org.example.constants.Anchor;
+import org.example.geometry.Link;
+import org.example.geometry.Point;
+import org.example.geometry.Size;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Random;
+
+import static org.example.constants.LayoutConstants.*;
 
 /**
  * Компактная силовая раскладка блоков без иерархии, близкая к квадрату.
@@ -11,7 +19,7 @@ import java.util.List;
  *   <li>Начальное размещение: обход графа в ширину (связанные блоки рядом), строки по целевой ширине,
  *       выбранной так, чтобы общий вид был близок к квадрату.</li>
  *   <li>Силы: пружины тянут связанные блоки друг к другу, пока между прямоугольниками не останется
- *       зазор {@link #GAP}; слабая гравитация собирает всё к центру; отталкивание убирает наложения.</li>
+ *       зазор {@code GAP}; слабая гравитация собирает всё к центру; отталкивание убирает наложения.</li>
  *   <li>Финал: снятие наложений, привязка к сетке 10px и «сжатие» к центру по осям, пока есть место.</li>
  * </ol>
  * Шаги 1-3 повторяются для многих начальных расстановок (детерминированные «зёрна»); из получившихся
@@ -19,85 +27,58 @@ import java.util.List;
  * линии, проходящие сквозь чужие блоки, отклонение габаритов от квадрата, площадь и суммарная длина связей.
  * Размеры блоков должны быть кратны 20 — тогда центры блоков лежат на сетке 10px (нужно маршрутизатору).
  */
-final class CompactLayout {
+public final class CompactLayout implements LayoutStrategy {
 
-    /** Минимальный зазор между блоками: два поля маршрутизатора по 20 + дорожки для линий. */
-    static final int GAP = 70;
-    static final int ORIGIN = 120;
+    private final LayoutOptions options;
 
-    /** Точка холста, к которой тянутся все блоки. */
-    enum Anchor {
-        MIDDLE(0.5, 0.5), TOP_LEFT(0, 0), TOP_RIGHT(1, 0), BOTTOM_LEFT(0, 1), BOTTOM_RIGHT(1, 1);
+    public CompactLayout(LayoutOptions options) {
+        this.options = options;
+    }
 
-        final double fx, fy;
-        Anchor(double fx, double fy) { this.fx = fx; this.fy = fy; }
-
-        /** Разбирает "top-left", "top_right", "middle", "center", "bottom-right"...; пусто = middle. */
-        static Anchor parse(String s) {
-            if (s == null || s.isBlank()) return MIDDLE;
-            String k = s.trim().toLowerCase().replace('_', '-').replace(' ', '-');
-            return switch (k) {
-                case "middle", "center", "centre" -> MIDDLE;
-                case "top-left", "left-top" -> TOP_LEFT;
-                case "top-right", "right-top" -> TOP_RIGHT;
-                case "bottom-left", "left-bottom" -> BOTTOM_LEFT;
-                case "bottom-right", "right-bottom" -> BOTTOM_RIGHT;
-                default -> throw new IllegalArgumentException("Неизвестный центр притяжения: '" + s
-                        + "'. Допустимо: top-left, top-right, middle, bottom-left, bottom-right");
-            };
+    @Override
+    public List<Point> place(List<Size> sizes, List<Attraction> attractions, List<Link> drawn) {
+        int n = sizes.size();
+        int[] w = new int[n], h = new int[n];
+        for (int i = 0; i < n; i++) {
+            w[i] = sizes.get(i).width();
+            h[i] = sizes.get(i).height();
         }
-    }
-
-    static final class Result {
-        final int[] x, y;
-        Result(int n) { x = new int[n]; y = new int[n]; }
-    }
-
-    private static final int TRIALS = 60;
-    /** Желаемое отношение ширины к высоте (как в ручных диаграммах: чуть шире, чем выше) и вес штрафа за отклонение. */
-    private static final double TARGET_ASPECT = 1.3;
-    private static final double ASPECT_WEIGHT = 15000.0;
-    /** Во сколько раз гравитация к углу сильнее, чем к центру. */
-    private static final double CORNER_GRAVITY = 3.0;
-    /** Вес штрафа за удаление центра масс от выбранного угла (в долях габаритов). */
-    private static final double ANCHOR_WEIGHT = 8000.0;
-
-    /**
-     * @param w     ширины блоков (кратны 20)
-     * @param h     высоты блоков (кратны 20)
-     * @param edges связи {a, b, вес}: чем больше вес, тем сильнее блоки притягиваются
-     * @param drawn рисуемые линии {a, b}: по ним оценивается число пересечений
-     */
-    static Result layout(int[] w, int[] h, List<int[]> edges, List<int[]> drawn) {
-        return layout(w, h, edges, drawn, 0, Anchor.MIDDLE);
+        List<int[]> edges = attractions.stream().map(a -> new int[]{a.a(), a.b(), a.weight()}).toList();
+        List<int[]> lines = drawn.stream().map(l -> new int[]{l.from(), l.to()}).toList();
+        Result r = layout(w, h, edges, lines, options.variant(), options.anchor());
+        List<Point> result = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) result.add(new Point(r.x[i], r.y[i]));
+        return result;
     }
 
     /** Сколько разных вариантов раскладки доступно (максимальное значение variant = это число минус 1). */
     static int variantCount(int n) {
-        return n > 40 ? 15 : TRIALS;
+        return n > LARGE_DIAGRAM ? TRIALS_LARGE : TRIALS;
     }
 
-    /**
-     * @param variant номер варианта: 0 — лучшая по оценке раскладка (как раньше), чем больше, тем хуже
-     *                по оценке и тем сильнее блоки меняют положение; значение за пределами обрезается
-     * @param anchor  точка холста, к которой притягиваются блоки
-     */
-    static Result layout(int[] w, int[] h, List<int[]> edges, List<int[]> drawn, int variant, Anchor anchor) {
+    private static final class Result {
+        final int[] x, y;
+        Result(int n) { x = new int[n]; y = new int[n]; }
+    }
+
+    private record Scored(double score, Result result) {}
+
+    private static Result layout(int[] w, int[] h, List<int[]> edges, List<int[]> drawn, int variant, Anchor anchor) {
         int n = w.length;
         if (n == 0) return new Result(0);
         int trials = variantCount(n);
-        List<Object[]> all = new ArrayList<>();
+        List<Scored> all = new ArrayList<>();
         for (int t = 0; t < trials; t++) {
-            java.util.Random rnd = t == 0 ? null : new java.util.Random(7919L * t + 13);
-            double rowFactor = t == 0 ? 3.0 : 2.0 + rnd.nextDouble() * 3.0;
+            Random rnd = t == 0 ? null : new Random(SEED_MULTIPLIER * t + SEED_OFFSET);
+            double rowFactor = t == 0 ? ROW_FACTOR_BASE : ROW_FACTOR_MIN + rnd.nextDouble() * ROW_FACTOR_SPREAD;
             Result r = single(w, h, edges, rnd, rowFactor, anchor);
-            all.add(new Object[]{score(r, w, h, drawn, anchor), r});
+            all.add(new Scored(score(r, w, h, drawn, anchor), r));
         }
-        all.sort(Comparator.comparingDouble(a -> (Double) a[0]));
-        return (Result) all.get(Math.max(0, Math.min(variant, all.size() - 1)))[1];
+        all.sort(Comparator.comparingDouble(Scored::score));
+        return all.get(Math.max(0, Math.min(variant, all.size() - 1))).result();
     }
 
-    private static Result single(int[] w, int[] h, List<int[]> edges, java.util.Random rnd, double rowFactor,
+    private static Result single(int[] w, int[] h, List<int[]> edges, Random rnd, double rowFactor,
                                  Anchor anchor) {
         int n = w.length;
         Result res = new Result(n);
@@ -105,15 +86,14 @@ final class CompactLayout {
         double[] cy = new double[n];
         initialPlacement(w, h, edges, cx, cy, rnd, rowFactor);
 
-        int iterations = 400;
-        for (int it = 0; it < iterations; it++) {
-            double cooling = 1.0 - (double) it / iterations;
+        for (int it = 0; it < ITERATIONS; it++) {
+            double cooling = 1.0 - (double) it / ITERATIONS;
             double k = 0.02 + 0.13 * cooling;
             attract(w, h, edges, cx, cy, k);
             gravity(cx, cy, (0.01 * cooling + 0.002) * (anchor == Anchor.MIDDLE ? 1 : CORNER_GRAVITY), anchor);
             separate(w, h, cx, cy, 2);
         }
-        for (int i = 0; i < 300 && separate(w, h, cx, cy, 1) > 0; i++) {
+        for (int i = 0; i < SEPARATION_PASSES && separate(w, h, cx, cy, 1) > 0; i++) {
             // досчитываем, пока есть наложения
         }
 
@@ -146,8 +126,8 @@ final class CompactLayout {
             double mx = 0, my = 0;
             for (int i = 0; i < n; i++) { mx += cx[i]; my += cy[i]; }
             mx /= n; my /= n;
-            anchorPenalty = ANCHOR_WEIGHT * (Math.abs((mx - minX) / width - anchor.fx)
-                    + Math.abs((my - minY) / height - anchor.fy));
+            anchorPenalty = ANCHOR_WEIGHT * (Math.abs((mx - minX) / width - anchor.fx())
+                    + Math.abs((my - minY) / height - anchor.fy()));
         }
 
         int crossings = 0, through = 0;
@@ -167,9 +147,9 @@ final class CompactLayout {
                         cx[f[0]], cy[f[0]], cx[f[1]], cy[f[1]])) crossings++;
             }
         }
-        return 1000.0 * crossings + 700.0 * through
+        return CROSSING_PENALTY * crossings + THROUGH_PENALTY * through
                 + ASPECT_WEIGHT * Math.abs(Math.log(width / height / TARGET_ASPECT))
-                + width * height / 8000.0 + length / 20.0 + anchorPenalty;
+                + width * height / AREA_DIVISOR + length / LENGTH_DIVISOR + anchorPenalty;
     }
 
     private static boolean segmentsCross(double ax, double ay, double bx, double by,
@@ -202,7 +182,7 @@ final class CompactLayout {
     }
 
     private static void initialPlacement(int[] w, int[] h, List<int[]> edges, double[] cx, double[] cy,
-                                         java.util.Random rnd, double rowFactor) {
+                                         Random rnd, double rowFactor) {
         int n = w.length;
         double[] degree = new double[n];
         List<List<Integer>> adj = new ArrayList<>();
@@ -279,7 +259,7 @@ final class CompactLayout {
             minX = Math.min(minX, cx[i]); maxX = Math.max(maxX, cx[i]);
             minY = Math.min(minY, cy[i]); maxY = Math.max(maxY, cy[i]);
         }
-        return new double[]{minX + (maxX - minX) * anchor.fx, minY + (maxY - minY) * anchor.fy};
+        return new double[]{minX + (maxX - minX) * anchor.fx(), minY + (maxY - minY) * anchor.fy()};
     }
 
     private static void gravity(double[] cx, double[] cy, double g, Anchor anchor) {
@@ -318,21 +298,21 @@ final class CompactLayout {
     /** После привязки к сетке могли появиться тесные места: раздвигаем целыми шагами по 10px. */
     private static void fixOverlaps(Result r, int[] w, int[] h) {
         int n = w.length;
-        for (int iter = 0; iter < 500; iter++) {
+        for (int iter = 0; iter < FIX_PASSES; iter++) {
             boolean changed = false;
             for (int a = 0; a < n; a++) {
                 for (int b = a + 1; b < n; b++) {
-                    if (!tooClose(r, w, h, a, b, GAP - 10)) continue;
+                    if (!tooClose(r, w, h, a, b, GAP - SNAP)) continue;
                     changed = true;
                     int dx = (r.x[b] + w[b] / 2) - (r.x[a] + w[a] / 2);
                     int dy = (r.y[b] + h[b] / 2) - (r.y[a] + h[a] / 2);
                     int ox = (w[a] + w[b]) / 2 + GAP - Math.abs(dx);
                     int oy = (h[a] + h[b]) / 2 + GAP - Math.abs(dy);
                     if (ox < oy) {
-                        int s = ((ox + 19) / 20) * 10 * (dx >= 0 ? 1 : -1);
+                        int s = ((ox + 2 * SNAP - 1) / (2 * SNAP)) * SNAP * (dx >= 0 ? 1 : -1);
                         r.x[b] += s; r.x[a] -= s;
                     } else {
-                        int s = ((oy + 19) / 20) * 10 * (dy >= 0 ? 1 : -1);
+                        int s = ((oy + 2 * SNAP - 1) / (2 * SNAP)) * SNAP * (dy >= 0 ? 1 : -1);
                         r.y[b] += s; r.y[a] -= s;
                     }
                 }
@@ -349,14 +329,14 @@ final class CompactLayout {
     /** Сдвигает блоки к точке притяжения по каждой оси шагами по 10px, пока не упрутся в соседей. */
     private static void squeeze(Result r, int[] w, int[] h, Anchor anchor) {
         int n = w.length;
-        for (int pass = 0; pass < 200; pass++) {
+        for (int pass = 0; pass < SQUEEZE_PASSES; pass++) {
             boolean moved = false;
             double[] cx = new double[n], cy = new double[n];
             for (int i = 0; i < n; i++) { cx[i] = r.x[i] + w[i] / 2.0; cy[i] = r.y[i] + h[i] / 2.0; }
             double[] a = anchorPoint(cx, cy, anchor);
             for (int i = 0; i < n; i++) {
-                int sx = (int) Math.signum(a[0] - (r.x[i] + w[i] / 2.0)) * 10;
-                int sy = (int) Math.signum(a[1] - (r.y[i] + h[i] / 2.0)) * 10;
+                int sx = (int) Math.signum(a[0] - (r.x[i] + w[i] / 2.0)) * SNAP;
+                int sy = (int) Math.signum(a[1] - (r.y[i] + h[i] / 2.0)) * SNAP;
                 if (sx != 0 && canMove(r, w, h, i, sx, 0)) { r.x[i] += sx; moved = true; }
                 if (sy != 0 && canMove(r, w, h, i, 0, sy)) { r.y[i] += sy; moved = true; }
             }
@@ -368,7 +348,7 @@ final class CompactLayout {
         r.x[i] += dx; r.y[i] += dy;
         boolean ok = true;
         for (int j = 0; j < w.length && ok; j++) {
-            if (j != i && tooClose(r, w, h, i, j, GAP - 10)) ok = false;
+            if (j != i && tooClose(r, w, h, i, j, GAP - SNAP)) ok = false;
         }
         r.x[i] -= dx; r.y[i] -= dy;
         return ok;
@@ -381,6 +361,6 @@ final class CompactLayout {
     }
 
     private static int snap10(double v) {
-        return (int) (Math.round(v / 10.0) * 10);
+        return (int) (Math.round(v / (double) SNAP) * SNAP);
     }
 }

@@ -1,28 +1,22 @@
 package org.example;
 
-import java.nio.file.Path;
+import org.example.api.UmlVerifier;
+import org.example.cli.CheckArgs;
+
 import java.util.List;
 
 /**
  * Точка входа CLI: проверяет полноту UML-диаграммы (.frip2) относительно Java-исходников.
- * Аргументы: {@code srcDir diagramFile [compiledDir]}. Код возврата: 0 — всё сходится, 1 — есть расхождения.
+ * Аргументы описаны в {@link CheckArgs}. Код возврата: 0 — всё сходится, 1 — есть расхождения.
  */
-public class CheckApp {
+public final class CheckApp {
+    private CheckApp() {}
 
-    /**
-     * Запускает проверку и печатает расхождения в консоль.
-     *
-     * @param args {@code srcDir diagramFile [compiledDir]}
-     * @throws Exception при ошибке компиляции/разбора исходников или чтения диаграммы
-     */
     public static void main(String[] args) throws Exception {
-        String srcDir = args.length > 0 ? args[0] : "/home/enot012/University/INF/SEM/TCP/src";
-        String diagram = args.length > 1 ? args[1] : "tt.frip2";
-        String compiledDir = args.length > 2 ? args[2] : null;
-
-        List<String> problems = DiagramChecker.check(srcDir, compiledDir, Path.of(diagram).toAbsolutePath());
+        CheckArgs a = CheckArgs.parse(args);
+        List<String> problems = new UmlVerifier(a.compiledDir()).verify(a.sourceDir(), a.diagram());
         if (problems.isEmpty()) {
-            System.out.println("OK: диаграмма " + diagram + " полностью соответствует исходникам.");
+            System.out.println("OK: диаграмма " + a.diagram() + " полностью соответствует исходникам.");
             return;
         }
         System.out.println("Найдено расхождений: " + problems.size());
